@@ -56,8 +56,10 @@ def main():
 
     stem = re.sub(r'[^\w. -]+', '_', str(meta.get('input', source.stem)).split('/')[-1].rsplit('.', 1)[0]).strip(' .')
     run_date = re.search(r'\d{8}', run.name)
-    prefix = run_date.group(0) if run_date else 'date-not-recorded'
-    stem = f'{prefix}_{stem or "recording"}'
+    prefix = run_date.group(0) if run_date else ''
+    stem = stem or "recording"
+    if prefix and not stem.startswith(prefix):
+        stem = f'{prefix}_{stem}'
     out = run / 'package'
     out.mkdir(exist_ok=True)
     rows = []
