@@ -183,6 +183,44 @@ fetdl() {
 
 alias fetdl="noglob fetdl"
 
+# Telegram photos, videos and albums.
+# Usage: tgdl <Telegram message link>
+
+unalias tgdl 2>/dev/null || true
+
+tgdl() {
+  emulate -L zsh
+  setopt PIPE_FAIL
+
+  local destination="$HOME/Downloads/Telegram"
+
+  (
+    if [[ $# -ne 1 || -z "$1" ]]; then
+      printf 'Usage: tgdl <Telegram message link>\n' >&2
+      exit 2
+    fi
+
+    case "$1" in
+      https://t.me/+*|https://t.me/joinchat/*)
+        printf 'Open the invite in Telegram, then copy the link to the specific media message.\n' >&2
+        exit 2
+        ;;
+    esac
+
+    if (( ! $+commands[tdl] )); then
+      printf 'tdl is missing. Install it with: brew install telegram-downloader\n' >&2
+      exit 127
+    fi
+
+    mkdir -p "$destination" || exit $?
+    command tdl dl -u "$1" --group --skip-same -d "$destination" || exit $?
+
+    printf 'Download folder: %s\n' "$destination"
+  ) 2>&1 | tee /dev/tty | pbcopy
+}
+
+alias tgdl="noglob tgdl"
+
 # =========================================
 # NODE VERSION MANAGER
 # =========================================
