@@ -14,6 +14,101 @@ step() {
   return "$rc"
 }
 
+upgrade_homebrew_packages() {
+  local outdated names token metadata classification rc
+  local -a automatic
+  automatic=()
+  MANUAL_UPDATES=0
+  MANUAL_REPORT=""
+
+  command -v jq >/dev/null || {
+    printf 'ERROR: Required JSON processor jq is unavailable.\n'
+    return 1
+  }
+
+  outdated=$(brew outdated --json=v2) || return $?
+
+  names=$(printf '%s\n' "$outdated" | jq -r '
+    if (.casks | type) != "array" or
+       (.formulae | type) != "array" then
+      error("Invalid outdated-package metadata")
+    else
+      .casks[] |
+      if (.name | type) != "string" or
+         (.pinned | type) != "boolean" then
+        error("Invalid cask record")
+      else
+        select(.pinned == false) | .name
+      end
+    end
+  ') || return $?
+
+  while IFS= read -r token; do
+    [[ -n "$token" ]] || continue
+
+    [[ "$token" =~ ^[a-zA-Z0-9][a-zA-Z0-9@+._/-]*$ ]] || {
+      printf 'ERROR: Invalid cask token: %s\n' "$token"
+      return 1
+    }
+
+    metadata=$(brew info --json=v2 --cask "$token") || return $?
+
+    classification=$(printf '%s\n' "$metadata" | jq -r '
+      if (.casks | type) != "array" or
+         (.casks | length) != 1 then
+        error("Unexpected cask metadata")
+      else
+        .casks[0] |
+        if (.artifacts | type) != "array" then
+          error("Missing installer metadata")
+        else
+          if any(.artifacts[]?;
+            any(.installer[]?;
+              type == "object" and has("manual")
+            )
+          ) then
+            "manual"
+          else
+            "automatic"
+          end
+        end
+      end
+    ') || return $?
+
+    case "$classification" in
+      manual)
+        local description
+        description=$(printf '%s\n' "$metadata" | jq -r '
+          .casks[0] |
+          "\(.token): \(.installed) -> \(.version)"
+        ') || return $?
+
+        MANUAL_UPDATES=$((MANUAL_UPDATES + 1))
+        MANUAL_REPORT="${MANUAL_REPORT}${description}"$'\n'
+        printf 'MANUAL UPDATE REQUIRED: %s\n' "$description"
+        ;;
+      automatic)
+        automatic+=("$token")
+        ;;
+      *)
+        printf 'ERROR: Unrecognised installer classification.\n'
+        return 1
+        ;;
+    esac
+  done <<< "$names"
+
+  step 'Upgrade Homebrew formulae' brew upgrade --formula || return $?
+
+  if [[ ${#automatic[@]} -gt 0 ]]; then
+    step 'Upgrade automatic casks' \
+      brew upgrade --cask "${automatic[@]}" || return $?
+  else
+    printf '\nNo automatic cask upgrades required.\n'
+  fi
+
+  return 0
+}
+
 main() {
   local machine ahead behind
   machine=$(/usr/sbin/scutil --get ComputerName) || return 1
@@ -40,12 +135,19 @@ main() {
   step 'Verify managed files and packages' /bin/bash "$REPO/shell/scripts/macsync.sh" status || return $?
   step 'Update Homebrew' brew update || return $?
   export HOMEBREW_NO_AUTO_UPDATE=1
-  step 'Upgrade Homebrew packages' brew upgrade || return $?
+  step 'Upgrade Homebrew packages' upgrade_homebrew_packages || return $?
   step 'Homebrew health' brew doctor || return $?
   step 'Memory and disk diagnostics' "$HOME/fixram.sh" || return $?
   step 'Safe cleanup' "$HOME/.local/bin/cleanmac" || return $?
   step 'Final alignment verification' /bin/bash "$REPO/shell/scripts/macsync.sh" status || return $?
-  printf '\nMaintenance completed successfully.\n'
+  if [[ "$MANUAL_UPDATES" -gt 0 ]]; then
+    printf '\n=== MANUAL UPDATES OUTSTANDING ===\n'
+    printf '%s' "$MANUAL_REPORT"
+    printf 'Manual updates outstanding: %s\n' "$MANUAL_UPDATES"
+    printf '\nMaintenance status: COMPLETE WITH MANUAL ACTION\n'
+  else
+    printf '\nMaintenance status: COMPLETE\n'
+  fi
 }
 
 {
