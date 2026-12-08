@@ -173,3 +173,5 @@ mas "Numbers", id: 361304891
 
 cask "spotify"
 cask "wd-security"
+
+cask "upscayl"
