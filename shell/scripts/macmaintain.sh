@@ -16,10 +16,12 @@ step() {
 
 upgrade_homebrew_packages() {
   local outdated names token metadata classification rc
+  local postflight remaining target
   local -a automatic
   automatic=()
   MANUAL_UPDATES=0
   MANUAL_REPORT=""
+  RECOVERED_CASK_UPGRADE=0
 
   command -v jq >/dev/null || {
     printf 'ERROR: Required JSON processor jq is unavailable.\n'
@@ -101,7 +103,52 @@ upgrade_homebrew_packages() {
 
   if [[ ${#automatic[@]} -gt 0 ]]; then
     step 'Upgrade automatic casks' \
-      brew upgrade --cask "${automatic[@]}" || return $?
+      brew upgrade --cask "${automatic[@]}"
+    rc=$?
+
+    if [[ "$rc" != 0 ]]; then
+      printf '\n=== Reconcile automatic cask upgrade ===\n'
+      printf 'Original upgrade exit code: %s\n' "$rc"
+
+      postflight=$(brew outdated --json=v2) || {
+        printf 'ERROR: Package-state verification failed.\n'
+        return "$rc"
+      }
+
+      remaining=$(printf '%s\n' "$postflight" | jq -r '
+        if (.casks | type) != "array" or
+           (.formulae | type) != "array" then
+          error("Invalid reconciliation metadata")
+        else
+          .casks[] |
+          if (.name | type) != "string" or
+             (.pinned | type) != "boolean" then
+            error("Invalid reconciliation cask record")
+          else
+            .name
+          end
+        end
+      ') || {
+        printf 'ERROR: Invalid reconciliation metadata.\n'
+        return "$rc"
+      }
+
+      for target in "${automatic[@]}"; do
+        if printf '%s\n' "$remaining" |
+           grep -Fxq -- "$target"; then
+          printf 'UNRESOLVED: %s remains outdated.\n' "$target"
+          return "$rc"
+        fi
+
+        if ! brew list --cask "$target" >/dev/null; then
+          printf 'UNRESOLVED: %s is not verified installed.\n' "$target"
+          return "$rc"
+        fi
+      done
+
+      RECOVERED_CASK_UPGRADE=1
+      printf 'RECOVERED: All targeted casks are installed and no longer outdated.\n'
+    fi
   else
     printf '\nNo automatic cask upgrades required.\n'
   fi
@@ -110,7 +157,12 @@ upgrade_homebrew_packages() {
 }
 
 main() {
-  local machine ahead behind
+  local machine ahead behind rc outcome health_ok
+  outcome=0
+  health_ok=0
+  MANUAL_UPDATES=0
+  MANUAL_REPORT=""
+  RECOVERED_CASK_UPGRADE=0
   machine=$(/usr/sbin/scutil --get ComputerName) || return 1
   printf 'MAC MAINTENANCE — %s\n' "$machine"
   case "$machine" in
@@ -135,19 +187,63 @@ main() {
   step 'Verify managed files and packages' /bin/bash "$REPO/shell/scripts/macsync.sh" status || return $?
   step 'Update Homebrew' brew update || return $?
   export HOMEBREW_NO_AUTO_UPDATE=1
-  step 'Upgrade Homebrew packages' upgrade_homebrew_packages || return $?
-  step 'Homebrew health' brew doctor || return $?
-  step 'Memory and disk diagnostics' "$HOME/fixram.sh" || return $?
-  step 'Safe cleanup' "$HOME/.local/bin/cleanmac" || return $?
-  step 'Final alignment verification' /bin/bash "$REPO/shell/scripts/macsync.sh" status || return $?
+  step 'Upgrade Homebrew packages' upgrade_homebrew_packages
+  rc=$?
+  if [[ "$rc" != 0 ]]; then
+    outcome="$rc"
+    printf 'WARNING: Package upgrade unresolved; continuing independent checks.\n'
+  fi
+
+  step 'Homebrew health' brew doctor
+  rc=$?
+  if [[ "$rc" == 0 ]]; then
+    health_ok=1
+  elif [[ "$outcome" == 0 ]]; then
+    outcome="$rc"
+  fi
+
+  step 'Memory and disk diagnostics' "$HOME/fixram.sh"
+  rc=$?
+  if [[ "$rc" != 0 && "$outcome" == 0 ]]; then
+    outcome="$rc"
+  fi
+
+  if [[ "$outcome" == 0 && "$health_ok" == 1 ]]; then
+    step 'Safe cleanup' "$HOME/.local/bin/cleanmac"
+    rc=$?
+    if [[ "$rc" != 0 ]]; then
+      outcome="$rc"
+    fi
+  else
+    printf '\nSKIPPED: Safe cleanup deferred because an earlier stage failed.\n'
+  fi
+
+  step 'Final alignment verification' /bin/bash "$REPO/shell/scripts/macsync.sh" status
+  rc=$?
+  if [[ "$rc" != 0 && "$outcome" == 0 ]]; then
+    outcome="$rc"
+  fi
   if [[ "$MANUAL_UPDATES" -gt 0 ]]; then
     printf '\n=== MANUAL UPDATES OUTSTANDING ===\n'
     printf '%s' "$MANUAL_REPORT"
     printf 'Manual updates outstanding: %s\n' "$MANUAL_UPDATES"
+  fi
+
+  if [[ "$RECOVERED_CASK_UPGRADE" == 1 ]]; then
+    printf '\nAutomatic cask upgrade recovery verified.\n'
+  fi
+
+  if [[ "$outcome" != 0 ]]; then
+    printf '\nMaintenance status: INCOMPLETE\n'
+  elif [[ "$MANUAL_UPDATES" -gt 0 ]]; then
     printf '\nMaintenance status: COMPLETE WITH MANUAL ACTION\n'
+  elif [[ "$RECOVERED_CASK_UPGRADE" == 1 ]]; then
+    printf '\nMaintenance status: COMPLETE - RECOVERED\n'
   else
     printf '\nMaintenance status: COMPLETE\n'
   fi
+
+  return "$outcome"
 }
 
 {
@@ -156,11 +252,16 @@ main() {
   printf '\nMaintenance outcome exit code: %s\n' "$result"
   exit "$result"
 } 2>&1 | tee "$LOG"
-result=${PIPESTATUS[0]}
+pipeline_results=("${PIPESTATUS[@]}")
+result=${pipeline_results[0]}
+if [[ "${pipeline_results[1]}" != 0 && "$result" == 0 ]]; then
+  result=${pipeline_results[1]}
+fi
 if /usr/bin/pbcopy < "$LOG"; then
   printf '\nResults copied to clipboard. Log: %s\n' "$LOG"
 else
   printf '\nClipboard copy failed. Log: %s\n' "$LOG"
   [[ "$result" != 0 ]] || result=1
 fi
+printf '\nFinal process exit code: %s\n' "$result"
 exit "$result"

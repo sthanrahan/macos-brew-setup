@@ -82,8 +82,14 @@ Telegram GUI applications are excluded from active profiles.
 
 Run macmaintain on either managed Mac. It verifies alignment, updates and
 upgrades Homebrew packages, runs brew doctor, invokes the current user's
-fixram.sh and runs cleanmac. It stops on failure and copies output,
-errors and exit codes to the macOS clipboard. Logs remain in a temporary file.
+fixram.sh and runs cleanmac. Preflight failures stop maintenance.
+After a failed automatic cask upgrade, package state is reconciled against
+the targeted casks. Recovery requires successful verification that those
+casks are installed and no longer outdated. Unresolved package failures
+remain non-zero while independent diagnostics and final alignment checks
+continue. Cleanup is deferred when an earlier stage fails. Manual installer
+updates are reported separately. Output, errors and exit codes are copied
+to the macOS clipboard. Logs remain in a temporary file.
 
 The command is stored in shell/scripts/macmaintain.sh and deployed to
 ~/.local/bin/macmaintain. macsync checks and deploys it alongside its other

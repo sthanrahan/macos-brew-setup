@@ -38,6 +38,33 @@ brew() {
         empty)
           printf '%s\n' '{"formulae":[],"casks":[]}'
           ;;
+        cask-recovered)
+          if [[ -f "$TEST_STATE" ]]; then
+            printf '%s\n' '{"formulae":[],"casks":[{"name":"manual-test","pinned":false}]}'
+          else
+            printf '%s\n' '{"formulae":[],"casks":[{"name":"manual-test","pinned":false},{"name":"auto-test","pinned":false}]}'
+          fi
+          ;;
+        reconciliation-failure)
+          if [[ -f "$TEST_STATE" ]]; then
+            return 11
+          fi
+          printf '%s\n' '{"formulae":[],"casks":[{"name":"auto-test","pinned":false}]}'
+          ;;
+        reconciliation-malformed)
+          if [[ -f "$TEST_STATE" ]]; then
+            printf '%s\n' '{"unexpected":true}'
+          else
+            printf '%s\n' '{"formulae":[],"casks":[{"name":"auto-test","pinned":false}]}'
+          fi
+          ;;
+        cask-missing)
+          if [[ -f "$TEST_STATE" ]]; then
+            printf '%s\n' '{"formulae":[],"casks":[]}'
+          else
+            printf '%s\n' '{"formulae":[],"casks":[{"name":"auto-test","pinned":false}]}'
+          fi
+          ;;
         malformed)
           printf '%s\n' '{"unexpected":true}'
           ;;
@@ -84,6 +111,11 @@ brew() {
           ;;
       esac
       ;;
+    list)
+      [[ "$*" == "list --cask auto-test" ]] || return 1
+      [[ "$SCENARIO" != cask-missing ]] || return 1
+      printf '%s\n' auto-test
+      ;;
     upgrade)
       printf 'SIMULATED: brew %s\n' "$*"
       case "$*" in
@@ -91,7 +123,12 @@ brew() {
           [[ "$SCENARIO" != formula-failure ]] || return 7
           ;;
         'upgrade --cask auto-test')
-          [[ "$SCENARIO" != cask-failure ]] || return 8
+          case "$SCENARIO" in
+            cask-failure|cask-recovered|reconciliation-failure|reconciliation-malformed|cask-missing)
+              touch "$TEST_STATE"
+              return 8
+              ;;
+          esac
           ;;
         *)
           printf 'ERROR: Unexpected upgrade arguments.\n'
@@ -105,17 +142,24 @@ brew() {
   esac
 }
 
+TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mnt04-tests.XXXXXX") || exit 1
+trap 'rm -rf "$TEST_DIR"' EXIT
+TEST_STATE="$TEST_DIR/upgrade-attempted"
+
 run_test() {
+  rm -f "$TEST_STATE"
   SCENARIO="$1"
   expected_rc="$2"
   expected_manual="$3"
+  expected_recovery="${4:-0}"
 
   printf '\n--- TEST: %s ---\n' "$SCENARIO"
   upgrade_homebrew_packages
   rc=$?
 
   if [[ "$rc" != "$expected_rc" ||
-        "$MANUAL_UPDATES" != "$expected_manual" ]]; then
+        "$MANUAL_UPDATES" != "$expected_manual" ||
+        "$RECOVERED_CASK_UPGRADE" != "$expected_recovery" ]]; then
     printf 'FAIL: rc=%s manual=%s\n' "$rc" "$MANUAL_UPDATES"
     return 1
   fi
@@ -127,6 +171,10 @@ run_test normal 0 1 || exit 1
 run_test empty 0 0 || exit 1
 run_test formula-failure 7 1 || exit 1
 run_test cask-failure 8 1 || exit 1
+run_test cask-recovered 0 1 1 || exit 1
+run_test reconciliation-failure 8 0 || exit 1
+run_test reconciliation-malformed 8 0 || exit 1
+run_test cask-missing 8 0 || exit 1
 run_test metadata-failure 9 1 || exit 1
 
 SCENARIO=malformed
