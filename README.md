@@ -99,6 +99,37 @@ preserving the existing review and backup safeguards.
 Maintenance does not create commits for package-version changes. Changes
 to the managed scripts themselves are committed and pushed deliberately.
 
+
+## Guarded synchronisation transactions
+
+Use `macsync apply` for shared environment deployment. It verifies managed
+files against the current and reviewed incoming commits before advancing
+the repository. A private transaction record under `.git/macsync-pending`
+preserves those exact commits across a restart or interrupted deployment.
+
+A pending deployment may be resumed only after repository and live-file
+validation. If the remote advances, the previously authorised target may
+be completed, provided it remains in remote history. Newer changes require
+a separate review. Unexpected repository state, invalid transactions and
+unrecorded live edits stop deployment.
+
+An exclusive apply lock prevents simultaneous deployments. An interrupted
+process may leave a stale lock; inspect the recorded PID and process state
+before removing it. Never remove an active deployment lock.
+
+All eight managed files are backed up before installation. Files are
+staged, syntax-checked and compared against the authorised target before
+individual atomic replacement. The deployment does not delegate to
+`shellsync pull` or perform a second repository pull.
+
+Package installation remains no-upgrade. Existing retirement policies
+remain authoritative. A successful final verification closes the
+transaction. Retain transaction records and backups when investigating
+an interrupted or unsuccessful deployment.
+
+The standalone shellsync command remains available for deliberate shell
+configuration work. Do not use it to bypass a pending macsync transaction.
+
 ## GitHub Copilot retirement
 
 github-copilot-app is deliberately retired on both managed Macs.

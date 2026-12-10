@@ -12,7 +12,7 @@ case "$MACHINE" in
 esac
 
 case "$ACTION" in
-  status|apply) ;;
+  status|apply|verify-pending) ;;
   *) printf 'Usage: macsync status | macsync apply\n'; exit 1 ;;
 esac
 
@@ -34,46 +34,232 @@ read -r AHEAD BEHIND <<< \
   "$(git rev-list --left-right --count HEAD...origin/main)"
 printf 'Ahead: %s | Behind: %s\n' "$AHEAD" "$BEHIND"
 
+MANAGED_FILES=(
+  .zshenv .zprofile .zshrc
+  fixram.sh memory_diagnostic.sh
+  cleanmac.sh macsync.sh macmaintain.sh
+)
+
+STATE_DIR="$REPO/.git"
+TRANSACTION="$STATE_DIR/macsync-pending"
+PREVIOUS=""
+TARGET=""
+LOCK="$STATE_DIR/macsync-apply.lock"
+LOCK_HELD=0
+
+release_lock() {
+  if [[ "$LOCK_HELD" == 1 ]]; then
+    rm -f "$LOCK/pid"
+    rmdir "$LOCK"
+    LOCK_HELD=0
+  fi
+}
+
+acquire_lock() {
+  if ! mkdir -m 700 "$LOCK"; then
+    printf 'STOP: Another deployment or stale lock exists.\n'
+    printf 'Inspect lock: %s\n' "$LOCK"
+    return 1
+  fi
+
+  LOCK_HELD=1
+  trap 'release_lock' EXIT
+
+  printf '%s\n' "$$" > "$LOCK/pid"
+}
+
+
+managed_paths() {
+  local item="$1"
+  case "$item" in
+    .*) SOURCE="shell/$item"; LIVE="$HOME/$item" ;;
+    cleanmac.sh|macsync.sh|macmaintain.sh)
+      SOURCE="shell/scripts/$item"
+      LIVE="$HOME/.local/bin/${item%.sh}"
+      ;;
+    *) SOURCE="shell/scripts/$item"; LIVE="$HOME/$item" ;;
+  esac
+}
+
+repository_clean() {
+  local state
+  state=$(git status --porcelain) || return 1
+  [[ -z "$state" ]]
+}
+
+valid_commit() {
+  local commit="$1"
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ "$(git cat-file -t "$commit")" == commit ]]
+}
+
+matches_commit() {
+  local commit="$1" source="$2" live="$3"
+  git cat-file blob "${commit}:${source}" |
+    cmp -s "$live" -
+}
+
+verify_live_files() {
+  # Bash uses dynamic scoping for local variables.
+  # Preserve the calling deployment loop's selected paths.
+  local item SOURCE LIVE
+  for item in "${MANAGED_FILES[@]}"; do
+    managed_paths "$item"
+
+    if [[ -L "$LIVE" ]]; then
+      printf 'STOP: Managed path is a symbolic link: %s\n' "$LIVE"
+      return 1
+    fi
+
+    if [[ -e "$LIVE" ]]; then
+      [[ -f "$LIVE" ]] || {
+        printf 'STOP: Managed path is not a regular file: %s\n' "$LIVE"
+        return 1
+      }
+
+      if ! matches_commit "$PREVIOUS" "$SOURCE" "$LIVE" &&
+         ! matches_commit "$TARGET" "$SOURCE" "$LIVE"; then
+        printf 'STOP: Unrecorded live edits: %s\n' "$LIVE"
+        return 1
+      fi
+    fi
+  done
+}
+
+load_transaction() {
+  local extra owner mode
+
+  [[ -f "$TRANSACTION" && ! -L "$TRANSACTION" ]] || {
+    printf 'STOP: Invalid synchronisation transaction file.\n'
+    return 1
+  }
+
+  owner=$(stat -f '%u' "$TRANSACTION") || return 1
+  mode=$(stat -f '%Lp' "$TRANSACTION") || return 1
+
+  [[ "$owner" == "$(id -u)" && "$mode" == 600 ]] || {
+    printf 'STOP: Transaction ownership or permissions are invalid.\n'
+    return 1
+  }
+
+  IFS=' ' read -r PREVIOUS TARGET extra < "$TRANSACTION" ||
+    return 1
+
+  [[ -z "$extra" ]] || return 1
+  [[ "$(wc -l < "$TRANSACTION" | tr -d ' ')" == 1 ]] ||
+    return 1
+
+  valid_commit "$PREVIOUS" || return 1
+  valid_commit "$TARGET" || return 1
+
+  git merge-base --is-ancestor "$PREVIOUS" "$TARGET" ||
+    return 1
+
+  local current
+  current=$(git rev-parse HEAD) || return 1
+
+  [[ "$current" == "$PREVIOUS" || "$current" == "$TARGET" ]] ||
+    return 1
+
+  local remote
+  remote=$(git rev-parse origin/main) || return 1
+
+  git merge-base --is-ancestor "$TARGET" "$remote" || {
+    printf 'STOP: Pending target is no longer in remote history.\n'
+    return 1
+  }
+
+  if [[ "$remote" != "$TARGET" ]]; then
+    printf 'NOTICE: Remote has advanced beyond the pending target.\n'
+    printf 'Only the previously authorised target will be deployed.\n'
+  fi
+}
+
+record_transaction() {
+  local staged
+  staged=$(mktemp "$STATE_DIR/.macsync-pending.XXXXXX") ||
+    return 1
+
+  if ! chmod 600 "$staged" ||
+     ! printf '%s %s\n' "$PREVIOUS" "$TARGET" > "$staged" ||
+     ! ln "$staged" "$TRANSACTION"; then
+    rm -f "$staged"
+    printf 'STOP: Could not create deployment transaction.\n'
+    return 1
+  fi
+
+  rm -f "$staged"
+}
+
 if [[ "$ACTION" == apply ]]; then
-  [[ -z "$(git status --porcelain)" ]] || {
-    printf 'STOP: Commit or resolve repository changes before applying.\n'
+  acquire_lock || exit 1
+
+  repository_clean || {
+    printf 'STOP: Repository is dirty or its state cannot be verified.\n'
     exit 1
   }
+
   [[ "$AHEAD" == 0 ]] || {
     printf 'STOP: Review local commits before applying.\n'
     exit 1
   }
 
-  # Preserve live edits: accept only the local or incoming canonical copy.
-  for item in .zshenv .zprofile .zshrc fixram.sh memory_diagnostic.sh cleanmac.sh macsync.sh macmaintain.sh; do
-    case "$item" in
-      .*) SOURCE="shell/$item"; LIVE="$HOME/$item" ;;
-      cleanmac.sh|macsync.sh|macmaintain.sh)
-        SOURCE="shell/scripts/$item"
-        LIVE="$HOME/.local/bin/${item%.sh}"
-        ;;
-      *) SOURCE="shell/scripts/$item"; LIVE="$HOME/$item" ;;
-    esac
-    if [[ -e "$LIVE" || -L "$LIVE" ]]; then
-      if ! cmp -s "$LIVE" "$REPO/$SOURCE" &&
-         ! git show "origin/main:$SOURCE" | cmp -s "$LIVE" -; then
-        printf 'STOP: Unrecorded live edits: %s\n' "$LIVE"
-        exit 1
-      fi
-    fi
-  done
+  if [[ -e "$TRANSACTION" || -L "$TRANSACTION" ]]; then
+    load_transaction || {
+      printf 'STOP: Pending deployment could not be validated.\n'
+      exit 1
+    }
 
-  if [[ "$BEHIND" != 0 ]]; then
-    printf '\nIncoming repository changes:\n'
-    git --no-pager diff --stat HEAD..origin/main
-    printf 'Pull these changes before preparing the installation plan? [y/N] '
+    printf '\nResuming verified synchronisation transaction.\n'
+    printf 'Previous: %s\nTarget:   %s\n' "$PREVIOUS" "$TARGET"
+
+    verify_live_files || exit 1
+
+    printf 'Resume this pending deployment? [y/N] '
     read -r ANSWER
     case "$ANSWER" in y|Y|yes|YES) ;; *) exit 1 ;; esac
-    git pull --ff-only origin main
+  else
+    PREVIOUS=$(git rev-parse HEAD)
+    TARGET=$(git rev-parse origin/main)
 
-    # Use the incoming version of this command.
+    valid_commit "$PREVIOUS" || exit 1
+    valid_commit "$TARGET" || exit 1
+    git merge-base --is-ancestor "$PREVIOUS" "$TARGET" ||
+      exit 1
+
+    verify_live_files || exit 1
+
+    if [[ "$PREVIOUS" != "$TARGET" ]]; then
+      printf '\nIncoming repository changes:\n'
+      git --no-pager diff --stat "$PREVIOUS" "$TARGET"
+
+      printf 'Synchronise to this reviewed commit? [y/N] '
+      read -r ANSWER
+      case "$ANSWER" in y|Y|yes|YES) ;; *) exit 1 ;; esac
+    fi
+
+    record_transaction || exit 1
+  fi
+
+  # Revalidate after confirmation and before repository advancement.
+  repository_clean || exit 1
+  load_transaction || exit 1
+  verify_live_files || exit 1
+
+  if [[ "$(git rev-parse HEAD)" != "$TARGET" ]]; then
+    git merge --ff-only "$TARGET"
+
+    [[ "$(git rev-parse HEAD)" == "$TARGET" ]] || exit 1
+
+    # Release before restarting. The pending transaction remains.
+    release_lock
     exec /bin/bash "$REPO/shell/scripts/macsync.sh" apply
   fi
+
+  [[ "$(git rev-parse HEAD)" == "$TARGET" ]] || exit 1
+  repository_clean || exit 1
+  verify_live_files || exit 1
+
 elif [[ "$BEHIND" != 0 ]]; then
   printf '\nIncoming changes:\n'
   git --no-pager diff --stat HEAD..origin/main
@@ -81,8 +267,14 @@ elif [[ "$BEHIND" != 0 ]]; then
   printf 'Run macsync apply to review and pull the incoming baseline.\n'
 fi
 
+if [[ "$ACTION" == status &&
+      ( -e "$TRANSACTION" || -L "$TRANSACTION" ) ]]; then
+  printf '\nNOTICE: A synchronisation transaction remains pending.\n'
+  printf 'Run macsync apply to review and resume it.\n'
+fi
+
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/macsync.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK"; release_lock' EXIT
 
 POLICY="$REPO/brew/retired-casks.txt"
 [[ -f "$POLICY" ]] || {
@@ -127,7 +319,9 @@ for item in .zshenv .zprofile .zshrc fixram.sh memory_diagnostic.sh cleanmac.sh 
       ;;
     *) SOURCE="shell/scripts/$item"; LIVE="$HOME/$item" ;;
   esac
-  if cmp -s "$REPO/$SOURCE" "$LIVE"; then
+  if [[ -f "$LIVE" && ! -L "$LIVE" ]] &&
+     cmp -s "$REPO/$SOURCE" "$LIVE" &&
+     { [[ "$item" != *.sh ]] || [[ -x "$LIVE" ]]; }; then
     printf 'IDENTICAL: %s\n' "$LIVE"
   else
     printf 'INSTALL OR UPDATE: %s\n' "$LIVE"
@@ -190,11 +384,32 @@ else
   printf 'None.\n'
 fi
 
+if [[ "$ACTION" == verify-pending ]]; then
+  load_transaction || exit 1
+  repository_clean || exit 1
+  [[ "$(git rev-parse HEAD)" == "$TARGET" ]] || exit 1
+  [[ "$DRIFT" == 0 ]] || exit 1
+
+  for item in "${MANAGED_FILES[@]}"; do
+    managed_paths "$item"
+    [[ -f "$LIVE" && ! -L "$LIVE" ]] || exit 1
+    matches_commit "$TARGET" "$SOURCE" "$LIVE" || exit 1
+
+    case "$item" in
+      *.sh) [[ -x "$LIVE" ]] || exit 1 ;;
+    esac
+  done
+
+  printf 'PASS: Pending target and declared packages verified.\n'
+  exit 0
+fi
+
 if [[ "$ACTION" == status ]]; then
   printf '\nCoverage: declared Brewfile packages and listed shared files.\n'
   printf 'Unmanaged apps, extra formulae and NVM are not reconciled.\n'
-  [[ "$AHEAD" == 0 && "$BEHIND" == 0 &&
-     -z "$(git status --porcelain)" && "$DRIFT" == 0 ]]
+  [[ "$AHEAD" == 0 && "$BEHIND" == 0 && "$DRIFT" == 0 ]] &&
+    repository_clean &&
+    [[ ! -e "$TRANSACTION" && ! -L "$TRANSACTION" ]]
   exit $?
 fi
 
@@ -213,23 +428,92 @@ done
 /bin/bash -n "$REPO/shell/scripts/macsync.sh"
 /bin/bash -n "$REPO/shell/scripts/macmaintain.sh"
 
+# Recheck the authorised baseline immediately before deployment.
+repository_clean || exit 1
+[[ "$(git rev-parse HEAD)" == "$TARGET" ]] || exit 1
+load_transaction || exit 1
+verify_live_files || exit 1
+
 BACKUP="$HOME/.zsh-backups/macsync-$(date +%Y%m%d-%H%M%S)-$$"
-mkdir -p "$BACKUP" "$HOME/.local/bin"
-for item in fixram.sh memory_diagnostic.sh; do
-  [[ ! -e "$HOME/$item" ]] ||
-    cp -p "$HOME/$item" "$BACKUP/$item"
-done
-for item in cleanmac macsync macmaintain; do
-  [[ ! -e "$HOME/.local/bin/$item" ]] ||
-    cp -p "$HOME/.local/bin/$item" "$BACKUP/$item"
+mkdir -p "$HOME/.zsh-backups" "$HOME/.local/bin"
+mkdir -m 700 "$BACKUP"
+
+printf '\n=== BACK UP ALL MANAGED FILES ===\n'
+
+for item in "${MANAGED_FILES[@]}"; do
+  managed_paths "$item"
+
+  if [[ -f "$LIVE" ]]; then
+    cp -p "$LIVE" "$BACKUP/$item"
+    cmp -s "$LIVE" "$BACKUP/$item" || exit 1
+    printf 'BACKED UP: %s\n' "$LIVE"
+  fi
 done
 
-# Delegate shell deployment to the existing guarded workflow.
-/bin/zsh -lic 'shellsync pull'
+printf 'Backup: %s\n' "$BACKUP"
 
-for item in cleanmac macsync macmaintain; do
-  cp -p "$REPO/shell/scripts/$item.sh" "$HOME/.local/bin/$item"
-  chmod 755 "$HOME/.local/bin/$item"
+printf '\n=== INSTALL VERIFIED MANAGED FILES ===\n'
+
+for item in "${MANAGED_FILES[@]}"; do
+  managed_paths "$item"
+
+  verify_live_files || exit 1
+
+  staged=$(mktemp "$(dirname "$LIVE")/.macsync.XXXXXX")
+
+  if ! cp -p "$REPO/$SOURCE" "$staged"; then
+    rm -f "$staged"
+    exit 1
+  fi
+
+  case "$item" in
+    .zshenv|.zprofile|.zshrc)
+      /bin/zsh -n "$staged" || {
+        rm -f "$staged"
+        exit 1
+      }
+      ;;
+    fixram.sh|memory_diagnostic.sh)
+      /bin/zsh -n "$staged" || {
+        rm -f "$staged"
+        exit 1
+      }
+      chmod 755 "$staged"
+      ;;
+    *)
+      /bin/bash -n "$staged" || {
+        rm -f "$staged"
+        exit 1
+      }
+      chmod 755 "$staged"
+      ;;
+  esac
+
+  if ! matches_commit "$TARGET" "$SOURCE" "$staged"; then
+    rm -f "$staged"
+    printf 'STOP: Staged file does not match target commit.\n'
+    exit 1
+  fi
+
+  if [[ -L "$LIVE" ]]; then
+    rm -f "$staged"
+    printf 'STOP: Managed path changed to a symbolic link.\n'
+    exit 1
+  fi
+
+  if [[ -e "$LIVE" ]]; then
+    if ! matches_commit "$PREVIOUS" "$SOURCE" "$LIVE" &&
+       ! matches_commit "$TARGET" "$SOURCE" "$LIVE"; then
+      rm -f "$staged"
+      printf 'STOP: Managed file changed during deployment.\n'
+      exit 1
+    fi
+  fi
+
+  mv -f "$staged" "$LIVE"
+  cmp -s "$REPO/$SOURCE" "$LIVE" || exit 1
+
+  printf 'INSTALLED: %s\n' "$LIVE"
 done
 
 /bin/bash "$REPO/shell/scripts/run-with-activity.sh" "Package installation" brew bundle install --no-upgrade --verbose --file="$REPO/Brewfile"
@@ -248,7 +532,29 @@ while IFS= read -r ENTRY; do
 done < "$WORK/mas-removals"
 
 brew bundle check --no-upgrade --verbose --file="$REPO/Brewfile"
+
+printf '\n=== VERIFY COMPLETED DEPLOYMENT ===\n'
+
+repository_clean || exit 1
+[[ "$(git rev-parse HEAD)" == "$TARGET" ]] || exit 1
+
+for item in "${MANAGED_FILES[@]}"; do
+  managed_paths "$item"
+  matches_commit "$TARGET" "$SOURCE" "$LIVE" || exit 1
+done
+
+# Verify while the transaction remains intact.
+if ! /bin/bash "$REPO/shell/scripts/macsync.sh" verify-pending; then
+  printf 'STOP: Final verification failed. Transaction retained.\n'
+  exit 1
+fi
+
+rm "$TRANSACTION"
+
+if [[ "$(git rev-parse origin/main)" != "$TARGET" ]]; then
+  printf 'NOTICE: Newer incoming changes remain for a separate review.\n'
+fi
+
 printf '\nBackup: %s\n' "$BACKUP"
 printf 'Apply complete. Open a new login shell after shell-file changes.\n'
-printf 'Verifying final state...\n'
-exec /bin/bash "$REPO/shell/scripts/macsync.sh" status
+printf 'Synchronisation transaction closed successfully.\n'
