@@ -156,6 +156,29 @@ upgrade_homebrew_packages() {
   return 0
 }
 
+check_homebrew_health() {
+  local report rc expected nonblank
+  report=$(brew doctor 2>&1)
+  rc=$?
+  [[ -z "$report" ]] || printf '%s\n' "$report"
+  [[ "$rc" != 0 ]] || return 0
+  if [[ "$rc" == 1 && "$MAC_ENV_PROFILE" == shannon ]]; then
+    nonblank=$(printf '%s\n' "$report" | /usr/bin/sed '/^[[:space:]]*$/d') ||
+      return "$rc"
+    expected='Please note that these warnings are just used to help the Homebrew maintainers
+with debugging if you file an issue. If everything you use Homebrew for is
+working fine: please don'"'"'t worry or file an issue; just ignore this. Thanks!
+Warning: The following formulae have the same name as core formulae:
+  jandedobbeleer/oh-my-posh/oh-my-posh
+Their taps are in use, so you must use these full names throughout Homebrew.'
+    if [[ "$nonblank" == "$expected" ]]; then
+      printf 'ADVISORY: brew doctor returned 1 for the installed Oh My Posh tap only.\n'
+      return 0
+    fi
+  fi
+  return "$rc"
+}
+
 main() {
   local machine ahead behind rc outcome health_ok
   outcome=0
@@ -194,7 +217,7 @@ main() {
     printf 'WARNING: Package upgrade unresolved; continuing independent checks.\n'
   fi
 
-  step 'Homebrew health' brew doctor
+  step 'Homebrew health' check_homebrew_health
   rc=$?
   if [[ "$rc" == 0 ]]; then
     health_ok=1
