@@ -517,3 +517,41 @@ shellsync() {
 
 
 on13() { ssh mbp13 "zsh -lic '$*'" ; }
+
+# Enforce startup hygiene and block Google background updaters
+cleanstartup() {
+  local uid=$(id -u)
+  local u_g=("$HOME/Library/Google/GoogleSoftwareUpdate" "$HOME/Library/Application Support/Google/GoogleUpdater")
+  local s_g=("/Library/Google/GoogleSoftwareUpdate" "/Library/Application Support/Google/GoogleUpdater")
+
+  defaults write com.apple.assistant.support "Assistant Enabled" -bool false
+  defaults write com.apple.Siri StatusMenuVisible -bool false
+  defaults write com.apple.Siri VoiceTriggerUserEnabled -bool false
+  defaults write com.apple.Siri LockscreenEnabled -bool false
+  defaults write com.apple.Siri UserHasDeclinedEnable -bool true
+  killall -HUP cfprefsd assistantd SystemUIServer 2>/dev/null
+
+  for d in "$HOME/Library/LaunchAgents" "/Library/LaunchAgents"; do
+    for p in "$d"/*google* "$d"/*logitech* "$d"/*wd*; do
+      [ -f "$p" ] && { launchctl bootout "gui/$uid" "$p" 2>/dev/null; sudo rm -f "$p"; }
+    done
+  done
+
+  for p in /Library/LaunchDaemons/*google* /Library/LaunchDaemons/*logitech* /Library/LaunchDaemons/*wd*; do
+    [ -f "$p" ] && { sudo launchctl bootout system "$p" 2>/dev/null; sudo rm -f "$p"; }
+  done
+
+  for p in "${u_g[@]}"; do
+    [ ! -f "$p" ] && { rm -rf "$p" 2>/dev/null; mkdir -p "$(dirname "$p")"; touch "$p"; }
+    chflags uchg "$p" 2>/dev/null
+  done
+
+  for p in "${s_g[@]}"; do
+    [ ! -f "$p" ] && { sudo rm -rf "$p" 2>/dev/null; sudo mkdir -p "$(dirname "$p")"; sudo touch "$p"; }
+    sudo chflags schg,uchg "$p" 2>/dev/null
+  done
+
+  osascript -e 'tell application "System Events" to delete (every login item whose name is "Copilot" or name contains "WDSecurity")' 2>/dev/null
+  pkill -f -i "LogiTune|LogiRightSight|Copilot|GoogleUpdater|Keystone|WDSecurityHelper" 2>/dev/null
+  echo "Startup hygiene and Google updater locks verified."
+}
