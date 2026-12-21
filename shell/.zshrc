@@ -128,6 +128,58 @@ netcheck() {
 }
 
 # =========================================
+# TIME MACHINE ALIGNMENT (READ-ONLY)
+# =========================================
+
+tmcheck() {
+  local expected_vol="One Touch"
+  local user_id
+  local dest
+  local vol_path
+  local latest
+  local status_out
+
+  user_id="$(whoami)"
+  if [[ "$user_id" == "sthanrahan" ]]; then
+    expected_vol="One Touch - MBP 13"
+  fi
+
+  echo "=== Time Machine Alignment ==="
+  echo "Expected Vol : $expected_vol"
+
+  dest="$(tmutil destinationinfo 2>/dev/null)"
+  if [[ -z "$dest" ]]; then
+    echo "WARN: No Time Machine destination configured."
+    return 0
+  fi
+
+  echo "$dest" | grep -E "Name|Mount Point|ID"
+
+  if echo "$dest" | grep -q "Name[[:space:]]*: ${expected_vol}$"; then
+    echo "OK: Bound to expected destination '$expected_vol'."
+  else
+    echo "WARN: Destination '$expected_vol' not matched in tmutil destinationinfo."
+  fi
+
+  vol_path="/Volumes/$expected_vol"
+  if [[ -d "$vol_path" ]]; then
+    echo "OK: Volume '$vol_path' is currently mounted."
+    if [[ -f "$vol_path/com.apple.TimeMachine.inheritance.plist" ]]; then
+      echo "WARN: Inheritance plist found on '$vol_path' (possible error 1003)."
+    fi
+    latest="$(tmutil latestbackup 2>/dev/null)"
+    echo "Latest Backup: ${latest:-none reported}"
+  else
+    echo "INFO: Volume '$vol_path' is not mounted (skipping backup & inheritance check)."
+  fi
+
+  status_out="$(tmutil status 2>/dev/null)"
+  if echo "$status_out" | grep -q "Running = 1"; then
+    echo "INFO: Backup session currently active (Running = 1)."
+  fi
+}
+
+# =========================================
 # MEDIA ARCHIVAL & EXTRACTION
 # =========================================
 
@@ -512,9 +564,6 @@ shellsync() {
   echo "============================================================"
   echo "[$machine | $(whoami)]"
 }
-
-
-
 
 on13() { ssh mbp13 "zsh -lic '$*'" ; }
 
