@@ -169,7 +169,7 @@ check_homebrew_health() {
 with debugging if you file an issue. If everything you use Homebrew for is
 working fine: please don'"'"'t worry or file an issue; just ignore this. Thanks!
 Warning: The following formulae have the same name as core formulae:
-  jandedobbeleer/oh-my-posh/oh-my-posh
+  oh-my-posh
 Their taps are in use, so you must use these full names throughout Homebrew.'
     if [[ "$nonblank" == "$expected" ]]; then
       printf 'ADVISORY: brew doctor returned 1 for the installed Oh My Posh tap only.\n'
